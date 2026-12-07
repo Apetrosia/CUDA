@@ -1,6 +1,6 @@
 // Variant 2 (shared-memory version): scalar product of corresponding rows.
-// Identical to dot_rows_slow.cu except that global loads are staged through
-// shared memory (coalesced tile load, then uncoalesced-but-bank-free reads).
+// One row is processed by one warp; global loads are coalesced through a
+// shared-memory tile, reduction is done with warp shuffles in registers.
 #include <cstdio>
 #include <cstdlib>
 #include <cmath>
@@ -26,56 +26,68 @@
 // SAME as dot_rows_slow: one thread per row, one scalar accumulator, same
 // summation order, same block size. THE ONLY DIFFERENCE is that the global
 // loads go through a shared-memory tile, so they are coalesced.
+// Layout: 1 row = 1 warp, BLOCK = WARPS_PER_BLOCK * 32.
+// Global loads are coalesced into a shared tile (lane = column), then each lane
+// sums its own contiguous 4-column chunk read back from shared as one float4.
+// Load mapping and compute mapping are therefore different, which is the whole
+// point of staging through shared memory. Row reduction is done in registers
+// with __shfl_down_sync, so there are no cross-warp barriers and no atomics.
 #ifndef TILE
-#define TILE 64
+#define TILE 128
 #endif
 #ifndef BLOCK
-#define BLOCK 32
+#define BLOCK 128
 #endif
+
+#define WARPS_PER_BLOCK (BLOCK / 32)
+#define CHUNK           4                 // columns per lane, = float4 width
+#define ROW_STRIDE      (TILE + 4)        // +4 keeps every row 16-byte aligned
 
 __global__ __launch_bounds__(BLOCK) void dotRowsShared(const float* __restrict__ A,
                                                       const float* __restrict__ B,
                                                       float* __restrict__ C,
                                                       int rows, int cols) {
-    // +1 word of padding per row: strided reads use stride TILE+1, which is
-    // coprime with 32 -> all 32 banks distinct, no conflicts
-    __shared__ float sA[BLOCK][TILE + 1];
-    __shared__ float sB[BLOCK][TILE + 1];
-    const int tid  = threadIdx.x;
-    const int row  = blockIdx.x * BLOCK + tid;
+    __shared__ float sA[WARPS_PER_BLOCK][ROW_STRIDE];
+    __shared__ float sB[WARPS_PER_BLOCK][ROW_STRIDE];
+
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    const int row  = blockIdx.x * WARPS_PER_BLOCK + warp;
+    if (row >= rows) return;
+
+    const float* a = A + (size_t)row * cols;
+    const float* b = B + (size_t)row * cols;
 
     float sum = 0.0f;
 
     for (int j0 = 0; j0 < cols; j0 += TILE) {
-        // (1) cooperative coalesced load: threads take consecutive columns of
-        //     consecutive rows, i.e. lane-adjacent addresses.
-        for (int idx = tid; idx < BLOCK * TILE; idx += BLOCK) {
-            const int r = idx / TILE;
-            const int c = idx - r * TILE;
-            const int gr = blockIdx.x * BLOCK + r;
+        // (1) coalesced load: lane l takes columns j0+l, j0+l+32, j0+l+64, ...
+        //     Consecutive lanes touch consecutive addresses -> 32+32*32 B of
+        //     useful data per request instead of 4 bytes out of 32 sectors.
+        for (int c = lane; c < TILE; c += 32) {
             const int gj = j0 + c;
-            if (gr < rows && gj < cols) {
-                const size_t g = (size_t)gr * cols + gj;
-                sA[r][c] = A[g];
-                sB[r][c] = B[g];
-            } else {
-                sA[r][c] = 0.0f;
-                sB[r][c] = 0.0f;
-            }
+            if (gj < cols) { sA[warp][c] = a[gj]; sB[warp][c] = b[gj]; }
+            else           { sA[warp][c] = 0.0f; sB[warp][c] = 0.0f; }
         }
-        __syncthreads();
+        __syncwarp();
 
-        // (2) exactly the same computation as the simple kernel: thread `row`
-        //     accumulates its own row, column by column, in the same order.
-        if (row < rows) {
-            const int lim = (j0 + TILE <= cols) ? TILE : (cols - j0);
-            for (int k = 0; k < lim; ++k) sum += sA[tid][k] * sB[tid][k];
-        }
-        __syncthreads();
+        // (2) compute: lane l owns the contiguous chunk [4*l, 4*l+4). Reading
+        //     it back as float4 is a bank-conflict-free 128-bit shared load.
+        const float4 va = *reinterpret_cast<const float4*>(&sA[warp][lane * CHUNK]);
+        const float4 vb = *reinterpret_cast<const float4*>(&sB[warp][lane * CHUNK]);
+        sum += va.x * vb.x + va.y * vb.y + va.z * vb.z + va.w * vb.w;
+
+        __syncwarp();   // tile is reused on the next iteration
     }
 
-    if (row < rows) C[row] = sum;
+    // (3) warp reduction in registers
+    for (int off = 16; off > 0; off >>= 1)
+        sum += __shfl_down_sync(0xffffffffu, sum, off);
+
+    if (lane == 0) C[row] = sum;
 }
+
+static_assert(TILE == 32 * CHUNK, "TILE must be exactly 32*CHUNK");
 
 int main(int argc, char** argv) {
     int rows = (argc > 1) ? atoi(argv[1]) : 4096;
@@ -115,7 +127,8 @@ int main(int argc, char** argv) {
     CUDA_CHECK(cudaMemcpy(dA, hA.data(), bytesAB, cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaMemcpy(dB, hB.data(), bytesAB, cudaMemcpyHostToDevice));
 
-    int grid = (rows + block - 1) / block;
+    const int warps_per_block = BLOCK / 32;
+    int grid = (rows + warps_per_block - 1) / warps_per_block;
 
     // ---- warmup ----
     // warmup: not included in the measured interval (clock ramp-up)
