@@ -1,0 +1,94 @@
+CUDA-Z Report
+=============
+Version: 0.10.251 64 bit http://cuda-z.sf.net/
+OS Version: Windows x86 6.2.9200 
+Driver Version: 621.40
+Driver Dll Version: 13.50 (32.0.16.2140)
+Runtime Dll Version: 6.50
+
+Core Information
+----------------
+	Name: NVIDIA GeForce RTX 5060 Ti              # GPU: не входит в формулы, только подпись
+	Compute Capability: 12.0                      # sm_120 (Blackwell): задает 128 FP32-ядер на SM -> N_cores
+	Clock Rate: 2647 MHz                          # CLK_sm   -> P_peak (формула)
+	PCI Location: 0:1:0
+	Multiprocessors: 36                           # N_sm     -> N_cores = N_sm * 128 = 4608
+	Threads Per Multiproc.: 1536                  # не используется в Roofline (нужно только для occupancy)
+	Warp Size: 32                                 # не используется в Roofline
+	Regs Per Block: 65536                         # не используется в Roofline
+	Threads Per Block: 1024                       # не используется в Roofline
+	Threads Dimensions: 1024 x 1024 x 64          # не используется в Roofline
+	Grid Dimensions: 2147483647 x 65535 x 65535   # не используется в Roofline
+	Watchdog Enabled: Yes                         # не используется в Roofline
+	Integrated GPU: No                            # не используется в Roofline
+	Concurrent Kernels: Yes                       # не используется в Roofline
+	Compute Mode: Default                         # не используется в Roofline
+	Stream Priorities: Yes                        # не используется в Roofline
+
+Memory Information
+------------------
+	Total Global: 15.9021 GiB                     # MEM_size: только контекст, в формулы Roofline не входит
+	Bus Width: 128 bits                           # W_bus    -> BW_peak
+	Clock Rate: 14.001 GHz                        # CLK_mem  -> BW_peak (GDDR7: 2 передачи за такт)
+	Error Correction: No                          # не используется в Roofline
+	L2 Cache Size: 48 KiB                         # НЕ ИСПОЛЬЗУЕТСЯ: значение недостоверно, на Roofline не влияет
+	Shared Per Block: 48 KiB                      # не используется в Roofline (только для occupancy)
+	Pitch: 2048 MiB                               # не используется в Roofline
+	Total Constant: 64 KiB                        # не используется в Roofline
+	Texture Alignment: 512 B                      # не используется в Roofline
+	Texture 1D Size: 131072                       # не используется в Roofline
+	Texture 2D Size: 131072 x 65536               # не используется в Roofline
+	Texture 3D Size: 16384 x 16384 x 16384        # не используется в Roofline
+	GPU Overlap: Yes                              # не используется в Roofline
+	Map Host Memory: Yes                          # не используется в Roofline
+	Unified Addressing: Yes                       # не используется в Roofline
+	Async Engine: Yes, Unidirectional             # не используется в Roofline
+
+Performance Information
+-----------------------
+Memory Copy
+	Host Pinned to Device: 13.2344 GiB/s          # не используется: это PCIe, не DRAM
+	Host Pageable to Device: 12.4576 GiB/s        # не используется: это PCIe, не DRAM
+	Device to Host Pinned: 13.1949 GiB/s          # не используется: это PCIe, не DRAM
+	Device to Host Pageable: 12.1114 GiB/s        # не используется: это PCIe, не DRAM
+	Device to Device: 188.271 GiB/s               # не используется: это копия через L2/DRAM, не пик DRAM
+GPU Core Performance
+	Single-precision Float: 25.1821 Tflop/s       # P_peak   -> I_ridge, t_flop (идет в расчет)
+	Double-precision Float: 412.141 Gflop/s       # не используется: задача на FP32
+	64-bit Integer: 3079.79 Giop/s                # не используется: задача на FP32
+	32-bit Integer: 12.909 Tiop/s                 # не используется: задача на FP32
+	24-bit Integer: 12.5181 Tiop/s                # не используется: задача на FP32
+
+Generated: Mon Dec 07 23:32:06 2026
+
+
+=====================================================================
+Параметры, взятые для ручного расчета Roofline
+=====================================================================
+
+Обозначение   Поле в этом отчете                    Значение        Куда идет
+------------- ------------------------------------- --------------- ------------------------------------------
+N_sm          Core -> Multiprocessors                36              N_cores = N_sm * 128 = 4608
+N_cores       (расчет: N_sm * 128 FP32/SM)           4608            P_peak (формула)
+CLK_sm        Core -> Clock Rate                     2647 MHz        P_peak (формула)
+P_peak        Performance -> Single-precision Float  25.1821 TFlop/s I_ridge = P_peak / BW_peak, t_flop
+W_bus         Memory -> Bus Width                    128 bits        BW_peak
+CLK_mem       Memory -> Clock Rate                   14.001 GHz      BW_peak
+BW_peak       (расчет: W_bus/8 * 2 * CLK_mem)        448.03 GB/s     t_mem = Bytes / BW_peak
+MEM_size      Memory -> Total Global                 15.9021 GiB     только контекст, в формулы не входит
+
+Формулы
+-------
+N_cores = N_sm * 128                                = 36 * 128                = 4608
+P_peak  = N_cores * 2 * CLK_sm                      = 4608 * 2 * 2.647e9      = 24.39 TFLOP/s   (формула)
+P_peak  = CUDA-Z -> Single-precision Float                                     = 25.18 TFLOP/s   (используется)
+BW_peak = W_bus / 8 * 2 * CLK_mem                   = 128/8 * 2 * 14.001e9    = 448.03 GB/s
+I_ridge = P_peak / BW_peak                          = 25.18e12 / 448.03e9     = 56.2 FLOP/byte
+t_mem   = Bytes / BW_peak                           = 134.234e6 / 448.03e9    = 0.2996 ms
+t_flop  = FLOP / P_peak                             = 33.554e6 / 25.18e12     = 0.0013 ms
+t_ideal = max(t_mem, t_flop)                                                  = 0.300 ms
+P_max   = I * BW_peak                               = 0.25 * 448.03           = 112.0 GFLOP/s
+
+Почему P_peak = 25.18, а не 24.39: Clock Rate 2647 MHz снят в момент отчета, а замер
+Single-precision Float выполнялся на boost-частоте 25.18e12 / (4608*2) = 2.73 GHz.
+=====================================================================
