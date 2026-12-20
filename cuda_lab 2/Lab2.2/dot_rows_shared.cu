@@ -41,7 +41,7 @@
 
 #define WARPS_PER_BLOCK (BLOCK / 32)
 #define CHUNK           4                 // columns per lane, = float4 width
-#define ROW_STRIDE      (TILE + 4)        // +4 keeps every row 16-byte aligned
+#define ROW_STRIDE      (TILE + 1)        // +4 keeps every row 16-byte aligned
 
 __global__ __launch_bounds__(BLOCK) void dotRowsShared(const float* __restrict__ A,
                                                       const float* __restrict__ B,
@@ -71,11 +71,13 @@ __global__ __launch_bounds__(BLOCK) void dotRowsShared(const float* __restrict__
         }
         __syncwarp();
 
-        // (2) compute: lane l owns the contiguous chunk [4*l, 4*l+4). Reading
-        //     it back as float4 is a bank-conflict-free 128-bit shared load.
-        const float4 va = *reinterpret_cast<const float4*>(&sA[warp][lane * CHUNK]);
-        const float4 vb = *reinterpret_cast<const float4*>(&sB[warp][lane * CHUNK]);
-        sum += va.x * vb.x + va.y * vb.y + va.z * vb.z + va.w * vb.w;
+        // (2) compute: каждый поток lane = 0..31 читает элементы с шагом 32
+        //     (lane, lane+32, lane+64, lane+96), попадая строго в свой банк 0..31 (0 конфликтов).
+        #pragma unroll
+        for (int k = 0; k < CHUNK; ++k) {
+            const int idx = lane + k * 32;
+            sum += sA[warp][idx] * sB[warp][idx];
+        }
 
         __syncwarp();   // tile is reused on the next iteration
     }

@@ -1,10 +1,10 @@
-// Variant 2, part 2 (Cooperative Groups version): scalar product of
-// corresponding rows of two row-major matrices.
-//
-// One warp processes one row. Global loads are coalesced because the lanes of
-// a warp read consecutive columns (lane, lane+32, lane+64, ...). The row is
-// reduced entirely inside the warp with cooperative_groups::reduce on a
-// 32-thread tile. NO shared memory is used anywhere in the kernel.
+// Variant 2 (Cooperative Groups version): scalar product of corresponding rows.
+// Same problem and the same launch configuration as dot_rows_shared, but the
+// row reduction is done by a cg::thread_block_tile<32> and NO shared memory is
+// used at all: every lane keeps its partial dot product in a register, and the
+// tile-wide reduction is performed by cooperative_groups::reduce.
+// Global loads stay coalesced: each lane reads 4 consecutive floats (16 B), so
+// a warp request covers a contiguous 512 B block of the row.
 #include <cstdio>
 #include <cstdlib>
 #include <cmath>
@@ -34,33 +34,37 @@ namespace cg = cooperative_groups;
 #ifndef BLOCK
 #define BLOCK 128
 #endif
-#define WARPS_PER_BLOCK (BLOCK / 32)
 
-// One warp per row. No shared memory: the staged tile of dot_rows_shared is
-// replaced by repeated coalesced global loads, and the intra-warp reduction
-// is expressed with cooperative_groups instead of a raw shuffle loop.
-__global__ __launch_bounds__(BLOCK) void dotRowsCoop(const float* __restrict__ A,
-                                                     const float* __restrict__ B,
-                                                     float* __restrict__ C,
-                                                     int rows, int cols) {
-    const cg::thread_block block = cg::this_thread_block();
-    const cg::thread_block_tile<32> tile = cg::tiled_partition<32>(block);
+#define WARPS_PER_BLOCK (BLOCK / 32)
+#define CHUNK           4                 // consecutive floats per lane
+
+__global__ __launch_bounds__(BLOCK) void dotRowsCG(const float* __restrict__ A,
+                                                   const float* __restrict__ B,
+                                                   float* __restrict__ C,
+                                                   int rows, int cols) {
+    cg::thread_block block = cg::this_thread_block();
+    cg::thread_block_tile<32> tile = cg::tiled_partition<32>(block);
 
     const int lane = tile.thread_rank();
     const int warp = threadIdx.x >> 5;
     const int row  = blockIdx.x * WARPS_PER_BLOCK + warp;
-    if (row >= rows) return;   // whole warp leaves together
+    if (row >= rows) return;
 
     const float* a = A + (size_t)row * cols;
     const float* b = B + (size_t)row * cols;
 
-    // (1) coalesced global reads: lane l takes columns l, l+32, l+64, ...
-    //     Consecutive lanes touch consecutive addresses -> 4 sectors/request.
     float sum = 0.0f;
-    for (int j = lane; j < cols; j += tile.size())
-        sum += a[j] * b[j];
 
-    // (2) hardware/cooperative-groups intra-warp reduction, no shared memory.
+    // Coalesced loads: lane l takes columns j0 + 4*l .. j0 + 4*l + 3.
+    const int vec_cols = cols & ~(CHUNK - 1);
+    for (int j = lane * CHUNK; j < vec_cols; j += 32 * CHUNK) {
+        #pragma unroll
+        for (int k = 0; k < CHUNK; ++k) sum += a[j + k] * b[j + k];
+    }
+    // Tail columns that do not fill a whole CHUNK.
+    for (int j = vec_cols + lane; j < cols; j += 32) sum += a[j] * b[j];
+
+    // Warp-wide reduction, no shared memory involved.
     sum = cg::reduce(tile, sum, cg::plus<float>());
 
     if (lane == 0) C[row] = sum;
@@ -71,7 +75,7 @@ int main(int argc, char** argv) {
     int cols = (argc > 2) ? atoi(argv[2]) : 4096;
     int iters = (argc > 3) ? atoi(argv[3]) : 5;
     unsigned seed = (argc > 4) ? (unsigned)strtoul(argv[4], nullptr, 10) : 12345u;
-    const int block = BLOCK;
+    const int block = BLOCK;   // identical launch config as dot_rows_shared
 
     size_t n = (size_t)rows * cols;
     size_t bytesAB = n * sizeof(float);
@@ -107,9 +111,10 @@ int main(int argc, char** argv) {
     const int warps_per_block = BLOCK / 32;
     int grid = (rows + warps_per_block - 1) / warps_per_block;
 
-    // ---- warmup (not included in the measured interval) ----
+    // ---- warmup ----
+    // warmup: not included in the measured interval (clock ramp-up)
     for (int i = 0; i < WARMUP; ++i)
-        dotRowsCoop<<<grid, BLOCK>>>(dA, dB, dC, rows, cols);
+        dotRowsCG<<<grid, BLOCK>>>(dA, dB, dC, rows, cols);
     CUDA_CHECK(cudaDeviceSynchronize());
 
     // ---- timing with CUDA events ----
@@ -117,7 +122,7 @@ int main(int argc, char** argv) {
     for (auto& e : ev) CUDA_CHECK(cudaEventCreate(&e));
     CUDA_CHECK(cudaEventRecord(ev[0]));
     for (int i = 0; i < iters; ++i) {
-        dotRowsCoop<<<grid, BLOCK>>>(dA, dB, dC, rows, cols);
+        dotRowsCG<<<grid, BLOCK>>>(dA, dB, dC, rows, cols);
         CUDA_CHECK(cudaEventRecord(ev[i + 1]));
     }
     CUDA_CHECK(cudaEventSynchronize(ev[iters]));
@@ -147,7 +152,7 @@ int main(int argc, char** argv) {
     double gflop = 2.0 * (double)rows * (double)cols / 1e9;
     double gbytes = (double)(2 * bytesAB + bytesC) / 1e9;
 
-    printf("dot_rows_coop: rows=%d cols=%d iters=%d seed=%u\n", rows, cols, iters, seed);
+    printf("dot_rows_cg: rows=%d cols=%d iters=%d seed=%u\n", rows, cols, iters, seed);
     printf("launch: grid=%d block=%d\n", grid, block);
     printf("iterations (ms):");
     for (double v : t) printf(" %.4f", v);
