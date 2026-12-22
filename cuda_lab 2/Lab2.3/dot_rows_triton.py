@@ -32,24 +32,15 @@ import triton.language as tl
 
 @triton.autotune(
     configs=[
-        # BLOCK_M rows x BLOCK_K columns, varying warps / pipeline stages
-        triton.Config({"BLOCK_M": 1, "BLOCK_K": 1024}, num_warps=4, num_stages=3),
-        triton.Config({"BLOCK_M": 1, "BLOCK_K": 2048}, num_warps=4, num_stages=3),
-        triton.Config({"BLOCK_M": 1, "BLOCK_K": 4096}, num_warps=4, num_stages=2),
-        triton.Config({"BLOCK_M": 1, "BLOCK_K": 4096}, num_warps=8, num_stages=2),
-        triton.Config({"BLOCK_M": 2, "BLOCK_K": 2048}, num_warps=4, num_stages=2),
-        triton.Config({"BLOCK_M": 2, "BLOCK_K": 4096}, num_warps=8, num_stages=2),
-        triton.Config({"BLOCK_M": 4, "BLOCK_K": 1024}, num_warps=4, num_stages=3),
-        triton.Config({"BLOCK_M": 4, "BLOCK_K": 2048}, num_warps=8, num_stages=2),
-        triton.Config({"BLOCK_M": 4, "BLOCK_K": 4096}, num_warps=8, num_stages=2),
-        triton.Config({"BLOCK_M": 8, "BLOCK_K": 512}, num_warps=4, num_stages=3),
-        triton.Config({"BLOCK_M": 8, "BLOCK_K": 1024}, num_warps=8, num_stages=2),
-        triton.Config({"BLOCK_M": 8, "BLOCK_K": 2048}, num_warps=8, num_stages=2),
-        triton.Config({"BLOCK_M": 16, "BLOCK_K": 512}, num_warps=8, num_stages=3),
-        triton.Config({"BLOCK_M": 16, "BLOCK_K": 1024}, num_warps=8, num_stages=2),
+        triton.Config({"BLOCK_M": m, "BLOCK_K": k}, num_warps=w, num_stages=s)
+        for m in [1, 2, 4, 8, 16, 32]
+        for k in [128, 256, 512]
+        for w in [4, 8]
+        for s in [1, 2, 3]
     ],
     key=["rows", "cols"],
 )
+
 @triton.jit
 def dot_rows_kernel(
     A,                      # *const float, rows x cols, row-major
@@ -109,7 +100,7 @@ def cpu_reference(a, b, rows, cols):
 def main():
     here = os.path.dirname(os.path.abspath(__file__))
     rows = int(sys.argv[1]) if len(sys.argv) > 1 else 4096
-    cols = int(sys.argv[2]) if len(sys.argv) > 2 else 4096
+    cols = int(sys.argv[2]) if len(sys.argv) > 2 else 512
     iters = int(sys.argv[3]) if len(sys.argv) > 3 else 200
     seed = int(sys.argv[4]) if len(sys.argv) > 4 else 12345
 
@@ -160,24 +151,24 @@ def main():
     gflop = 2.0 * rows * cols / 1e9
     gbytes = (2 * rows * cols * 4 + rows * 4) / 1e9
 
-    print(f"dot_rows_triton: rows={rows} cols={cols} iters={iters} seed={seed}")
-    print(f"autotune best config: {best}")
+    print(f"dot_rows_triton: rows={rows} cols={cols} iters={iters} seed={seed}\n")
+    print(f"autotune best config: {best}\n")
     print(f"iterations (ms): " + " ".join(f"{t:.4f}" for t in times[:10]) +
-          (" ..." if iters > 10 else ""))
-    print(f"kernel time: median {med:.4f} ms, mean {mean:.4f} ms, min {tmin:.4f} ms")
+          (" ...\n" if iters > 10 else "\n"))
+    print(f"kernel time: median {med:.4f} ms, mean {mean:.4f} ms, min {tmin:.4f} ms\n")
     print(f"throughput: {gflop / (med * 1e-3):.2f} GFLOP/s, "
-          f"{gbytes / (med * 1e-3):.2f} GB/s")
+          f"{gbytes / (med * 1e-3):.2f} GB/s\n")
     print(f"check vs CPU double ref: max abs err triton {max_tri:.6g}, "
-          f"cpp {max_cpp:.6g} (tol {tol:.6g})")
+          f"cpp {max_cpp:.6g} (tol {tol:.6g})\n")
     print(f"check vs C++ dotRowsShared: max abs err {max_diff:.6g} (tol {tol:.6g}) "
-          f"-> {'PASSED' if ok else 'FAILED'}")
-    print(f"cpp harness wall time (one launch incl. file IO): {cpp_wall * 1e3:.1f} ms")
+          f"-> {'PASSED' if ok else 'FAILED'}\n")
+    print(f"cpp harness wall time (one launch incl. file IO): {cpp_wall * 1e3:.1f} ms\n")
 
     # keep a machine-readable line for the report
     print(f"RESULT rows={rows} cols={cols} triton_median_ms={med:.4f} "
           f"triton_gflops={gflop / (med * 1e-3):.2f} "
           f"triton_gbps={gbytes / (med * 1e-3):.2f} "
-          f"config={best} status={'PASSED' if ok else 'FAILED'}")
+          f"config={best} status={'PASSED' if ok else 'FAILED'}\n")
 
     for name in ("_A.f32", "_B.f32", "_C.f32"):
         try:
